@@ -8,10 +8,12 @@ __pycache__/
 venv/
 env/
 
-# 日志
+# 日志与本地配置 / 凭证（绝不提交）
 *.log
-
-# 不要提交任何本地凭证 / Token 文件
-.token
 .env
+.env.*
+.token
 *.secret
+config.json
+accounts.json
+wb_access_tokens*

@@ -1,0 +1,53 @@
+name: WorkBuddy Daily Checkin
+
+on:
+  schedule:
+    # GitHub Actions 的 on.schedule 不能读取 Repository Variables，所以这里只是
+    # 每 30 分钟一次的“心跳”；真正的签到时间由 Repository Variable
+    # WB_CHECKIN_TIME（北京时间 HH:MM，逗号分隔）在运行时判断。
+    # 不设置 WB_CHECKIN_TIME 时默认 08:30,20:30（保持原来的两次）。
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbuddy-checkin
+  cancel-in-progress: false
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check Beijing schedule (WB_CHECKIN_TIME)
+        id: gate
+        env:
+          WB_CHECKIN_TIME: ${{ vars.WB_CHECKIN_TIME }}
+        run: python3 workbuddy_schedule.py >> "$GITHUB_OUTPUT"
+
+      - name: Setup Python
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Run checkin
+        if: steps.gate.outputs.run == 'true'
+        env:
+          # 唯一必填凭证：逗号分隔，支持 uid:nickname:token / uid:token / 纯 token；
+          # 只签到 1 个账号时也填这个 Secret，就一项。
+          WB_ACCESS_TOKENS: ${{ secrets.WB_ACCESS_TOKENS }}
+          # 可选：只有运行环境不能直连接口时才需要设置这个 Secret
+          WB_PROXY: ${{ secrets.WB_PROXY }}
+        run: |
+          set -o pipefail
+          python workbuddy_checkin.py 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

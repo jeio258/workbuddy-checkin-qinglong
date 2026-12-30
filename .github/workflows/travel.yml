@@ -1,0 +1,43 @@
+name: WorkBuddy Buddy Travel
+
+on:
+  schedule:
+    # 可选的宠物探险任务：默认每 2 小时跑一次，及时领取归来奖励并再次派出
+    - cron: "15 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbuddy-buddy-travel
+  cancel-in-progress: false
+
+jobs:
+  travel:
+    # 不想跑宠物任务：仓库 Settings -> Secrets and variables -> Actions -> Variables
+    # 新建 WB_ENABLE_TRAVEL = 0，或者直接删除本 workflow 文件。
+    if: ${{ vars.WB_ENABLE_TRAVEL != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run buddy travel
+        env:
+          WB_ACCESS_TOKENS: ${{ secrets.WB_ACCESS_TOKENS }}
+          WB_PROXY: ${{ secrets.WB_PROXY }}
+          WB_TRAVEL_LOCATION: ${{ vars.WB_TRAVEL_LOCATION }}
+          WB_TRAVEL_AUTO_DEPART: ${{ vars.WB_TRAVEL_AUTO_DEPART }}
+        run: |
+          set -o pipefail
+          python workbuddy_buddy_travel.py 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,196 +1,169 @@
-# WorkBuddy 自动化工具箱（青龙面板版） ⚡
+# WorkBuddy 每日签到 + 宠物探险（青龙面板 / GitHub Actions 通用版）
 
-> 把 WorkBuddy 的「每日签到」和「宠物自动探险领积分」两个高频手动操作完全自动化，纯 Python 跑在[青龙面板](https://github.com/whyour/qinglong)上定时执行。
+以 [`jeio258/workbuddy-checkin-qinglong`](https://github.com/jeio258/workbuddy-checkin-qinglong) 为基准整理：
+**青龙面板和 GitHub Actions 共用同一套 Python 脚本、同一套 `WB_ACCESS_TOKENS` 凭证变量。**
+不读取旧版 `WORKBUDDY_*`、本地 `config.json`；也不再有 `WB_ACCESS_TOKEN` 这种“单账号模式”。
 
-[![GitHub](https://img.shields.io/badge/GitHub-xmgzxmgz%2Fworkbuddy--checkin--qinglong-blue?logo=github)](https://github.com/xmgzxmgz/workbuddy-checkin-qinglong)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-青龙面板-orange)](https://github.com/whyour/qinglong)
-[![Python](https://img.shields.io/badge/Python-3.8%2B-blue)](https://www.python.org)
-[![Deps](https://img.shields.io/badge/deps-requests%20only-lightgrey)](requirements.txt)
+## 功能
 
-[🐱 一键订阅到青龙](#-安装) · [🐛 报 Issue](https://github.com/xmgzxmgz/workbuddy-checkin-qinglong/issues) · [💡 提需求](https://github.com/xmgzxmgz/workbuddy-checkin-qinglong/issues)
+| 文件 | 功能 |
+|---|---|
+| `workbuddy_checkin.py` | 每日签到（`checkin-activity-status` + `daily-checkin`）；已签到幂等跳过；回传积分/套餐（`get-user-resource`） |
+| `workbuddy_buddy_travel.py` | 宠物探险状态机：已归来领取 / 空闲自动派出 / 探险中等待 / 达上限跳过（可选任务） |
+| `workbuddy_common.py` | 公共层：账号解析、JWT `sub`/`exp`、固定请求头、HTTP、日志、过期预警、青龙通知 |
 
----
+## 一、先看变量总表
 
-## 📑 目录
-- [✨ 功能](#-功能)
-- [💡 为什么用这个](#-为什么用这个)
-- [🔧 安装](#-安装)
-- [🚀 快速开始](#-快速开始)
-- [🔀 工作流](#-工作流)
-- [🏗️ 架构](#-架构)
-- [🔐 获取 Token](#-获取-token)
-- [🌿 环境变量](#-环境变量)
-- [🗺️ 路线图](#-路线图)
-- [❓ 常见问题](#-常见问题)
-- [🙏 致谢](#-致谢)
+### 1. 唯一必填：`WB_ACCESS_TOKENS`
 
-## ✨ 功能
+| 项目 | 说明 |
+|---|---|
+| 必填吗 | **是**。签到、宠物任务都只读这一个凭证变量 |
+| 填什么 | 逗号分隔的账号列表；每项支持 `uid:nickname:token` / `uid:token` / 纯 `token` |
+| 只签到 1 个账号 | **也填这个变量，只写一项就行**，没有单独的 `WB_ACCESS_TOKEN` 单账号模式 |
+| 多个账号 | 用英文逗号追加，例如 `uidA:账号A:tokenA,uidB:账号B:tokenB` |
+| 没有它会怎样 | 直接报 `❌ 未检测到 Token：请设置环境变量 WB_ACCESS_TOKENS`，退出码 2（失败） |
+| 填错的常见情况 | token 是 `$wbEncrypted` 加密对象不是明文 JWT → 401；账号多了/少了逗号 → 解析失败或 token 错误 |
 
-| 脚本 | 功能 | 状态 |
-| --- | --- | --- |
-| `workbuddy_checkin.py` | 每日自动签到，领取积分；回传积分/套餐数据（总积分/剩余/已用） | ✅ 稳定 |
-| `workbuddy_buddy_travel.py` | 宠物自动探险（派出）+ 归来自动领积分 | ✅ 稳定 |
+格式细节：
+- `token` 必须是明文 JWT（`eyJ...` 开头）。它在 base64url 里不含冒号/逗号，所以按最后一个冒号切 token 是安全的。
+- `uid` 可以省略：脚本会从 JWT payload 的 `sub` 自动解析。
+- `nickname` 可以省略，也可以包含冒号（例如 `uid:我的:昵称:token` 也能正确解析）；只用于日志显示。
+- 同一个 token 写了两次会自动去重；未写 uid 的账号自动用 JWT 的 `sub`。
+- 某个账号失败不影响其他账号继续签到；最后 `成功 X / 失败 Y / 共 N`，有失败退出码就是 1。
 
-两个脚本共用同一套设计原则：
+### 2. 可选：`WB_PROXY`（网络代理，跟签到逻辑无关）
 
-- **零重依赖**：仅需 `requests`（青龙一般已自带），缺失时自动回退标准库 `urllib`
-- **Token 不写死**：全部从环境变量读取，支持多账号一行配置
-- **幂等安全**：高频运行无副作用；已签到 / 宠物空闲时调用领取会被优雅跳过
-- **青龙友好**：输出直接被面板捕获并推送通知（Server 酱 / 钉钉 / 企业微信 / Telegram）
+| 情况 | 具体作用 |
+|---|---|
+| **不填（默认）** | 所有请求从运行脚本的机器**直连**官方接口；脚本会忽略系统 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量，也忽略系统代理设置，不需要任何代理软件 |
+| **填了** | 所有签到/积分/宠物请求都走这个代理地址，例如 `http://127.0.0.1:7897`；用于“本机/容器不能直接访问官方接口、必须走代理才能出网”的环境 |
+| 必须吗 | **不必须**。GitHub Actions 官方 ubuntu runner 能直连官方接口（本机真实直连测试也通过），所以 **GitHub Actions 里不用建 `WB_PROXY` Secret** |
+| 不填但网络被墙/被限 | 请求会超时/连接失败，日志里 `异常: ...`，需要时再配代理即可 |
+| 填了但代理不可用 | 所有请求走不通，同样报连接错误；把 `WB_PROXY` 删掉就恢复直连 |
 
-> ⚠️ 本工具仅向官方接口 `copilot.tencent.com` 发送**你自己的** Bearer Token，不会上传到任何第三方。**Token 属于敏感凭证，请勿提交到公开仓库、也不要在公开场合泄露。** 登录态通常约 90 天有效，过期后需重新获取并更新环境变量。
+→ 一句话：`WB_PROXY` 只是“网络不通时的出口”，不是账号配置，默认不用管。
 
-## 💡 为什么用这个
+### 3. 只在宠物探险任务用的可选变量（不跑宠物完全不用管）
 
-| 能力 | 本工具 | 手动操作 | 其它签到脚本 |
-| --- | --- | --- | --- |
-| 每日签到 | ✅ 自动 | ❌ 易忘 | ✅ |
-| 宠物探险 + 领积分 | ✅ 全自动 | ❌ 需手动领 | ⚠️ 少见 |
-| 多账号一行配置 | ✅ | ❌ | ⚠️ 各异 |
-| 幂等可高频跑 | ✅ | — | ⚠️ |
-| 零重依赖 | ✅ requests/urllib | — | ❌ 常带重依赖 |
+| 变量 | 默认（不填时） | 填了会怎样 | 必须吗 |
+|---|---|---|---|
+| `WB_TRAVEL_LOCATION` | 取官方配置里的第一个地点 | 指定宠物探险地点：数字 id 或 code（如 `coffee`）；找不到就回退第一个 | 否 |
+| `WB_TRAVEL_AUTO_DEPART` | `1`（空闲且未达上限时自动派出） | 设 `0` 则只领取已归来的奖励，不自动派出 | 否 |
+| `WB_ENABLE_TRAVEL`（仅 GitHub Actions 的 Repository Variable） | 不填 = 宠物 workflow 启用 | 设 `0` = 跳过宠物 workflow；或者直接删 `.github/workflows/travel.yml` | 否 |
 
-## 🔧 安装
+### 4. 已删除的变量（不再读取，别再配置）
 
-**方式一：青龙面板订阅（推荐）**
-1. 打开青龙面板 → **订阅管理** → **新建订阅**
-2. 填写：
-   - 名称：`workbuddy-checkin`
-   - 仓库地址：`https://github.com/xmgzxmgz/workbuddy-checkin-qinglong`
-   - 定时规则：`0 0 * * *`（每天 0 点，可按需调整）
-3. 保存并**运行一次**拉取脚本
+`WB_ACCESS_TOKEN`（单账号） · `WB_USER_ID` · `WB_DOMAIN` · `QINGLONG_NOTIFY` ·
+旧项目的 `WORKBUDDY_ACCESS_TOKEN` / `WORKBUDDY_UID` / `WORKBUDDY_ACCOUNT_NAME` / `WORKBUDDY_DOMAIN` / `WORKBUDDY_ENTERPRISE_ID` / `WORKBUDDY_ACCOUNTS`。
+原因见下面“请求头”和“相对基准的简化”。
 
-**方式二：本地 / 服务器**
-```bash
-git clone https://github.com/xmgzxmgz/workbuddy-checkin-qinglong.git
-cd workbuddy-checkin-qinglong
-pip install -r requirements.txt   # 仅 requests
-```
+## 二、请求头都写死在代码里了（没有配置项）
 
-## 🚀 快速开始
+`workbuddy_common.py` 的 `_headers()` 固定发送下面这些；**没有请求头相关的环境变量**：
 
-配置环境变量（青龙：配置文件 / 环境变量；本地：直接前缀）：
+| 请求头 | 写死的值 | 作用 / 怎么来的 |
+|---|---|---|
+| `Content-Type` | `application/json` | 请求体是 JSON（空对象 `{}` 或积分查询体） |
+| `Accept` | `application/json` | 要求服务端返回 JSON |
+| `User-Agent` | `CLI/2.63.2 CodeBuddy/2.63.2` | 官方 CLI 的 UA；`get-user-resource` 会校验，缺失/不一致会报 `10085 请求不合法`；不能随意改 |
+| `X-Domain` | `www.codebuddy.cn` | 告诉接口按 CodeBuddy 国内站站点处理（DOMAIN 已写死，不再用 `WB_DOMAIN` 覆盖；当前账号实测该写死值可正常签到+查积分） |
+| `Authorization` | `Bearer <当前账号的 token>` | 真正的登录凭证；每个账号不同，不能写死成一个值，由 `WB_ACCESS_TOKENS` 里该项 token 自动拼出来 |
+| `X-User-Id` | 当前账号 JWT 的 `sub`（= uid） | 账号标识头，不是密码；每个账号不同但**不用你填**，脚本自动从 token 的 `sub` 解析（`uid:nickname:token` 里写了 uid 就用那个 uid） |
 
-```bash
-# 单账号
-export WB_ACCESS_TOKEN="eyJxxxx.your.token"
+所以：**固定值全部写死；每账号的 `Authorization` 和 `X-User-Id` 自动生成。你不需要配置任何请求头。**
 
-# 多账号（逗号分隔；支持 uid:nickname:token / uid:token / 纯 token）
-export WB_ACCESS_TOKENS="eyJ...a,10086:小明:eyJ...b,8888:阿花:eyJ...c"
-```
+## 三、青龙面板用法
 
-青龙里给两个脚本分别建任务，命令如：
+1. 把 3 个 `.py` 文件放到青龙的脚本目录（或订阅本仓库）。
+2. 依赖：`requests`（青龙通常自带，`requirements.txt` 也声明了；没有会自动用 urllib）。
+3. 青龙「环境变量」里新建 `WB_ACCESS_TOKENS`，值是逗号分隔的账号（单个账号也只填它）。
+4. 任务命令：
+
 ```bash
 task workbuddy_checkin.py
-task workbuddy_buddy_travel.py
+task workbuddy_buddy_travel.py    # 可选：宠物自动探险
 ```
 
-本地调试（不依赖青龙）：
-```bash
-WB_ACCESS_TOKEN=xxxx python3 workbuddy_checkin.py
-WB_ACCESS_TOKENS=xxxx python3 workbuddy_buddy_travel.py
+签到 cron 可设 `0 0 * * *`；宠物任务每 1~3 小时跑一次即可。
+青龙运行时会自动注入 `QLAPI`，脚本检测到它就直接调用 `QLAPI.systemNotify` 推送；本地/GitHub Actions 没 QLAPI 会自动跳过，不会报错，也不需要 `QINGLONG_NOTIFY`。
+
+## 四、GitHub Actions 用法
+
+去私有仓库 **Settings → Secrets and variables → Actions**：
+
+**Repository secrets（敏感）**
+
+| Secret | 必填 | 值 |
+|---|---|---|
+| `WB_ACCESS_TOKENS` | **是** | 逗号分隔账号列表（1 个账号也写一项）；当前账号的值见本地 `workbuddy-analysis\WB_ACCESS_TOKENS.txt` |
+| `WB_PROXY` | 否 | 一般不用。只有 Actions/你的 runner 不能直连接口时才填 |
+
+**Repository variables（非敏感，可选）**
+
+| Variable | 要不要填 |
+|---|---|
+| `WB_CHECKIN_TIME` | 签到时间（北京时间），如 `08:30,20:30`。不填默认 `08:30,20:30`；只填一个就是每天一次；填多个即每天多次 |
+| `WB_TRAVEL_LOCATION` / `WB_TRAVEL_AUTO_DEPART` | 跑宠物才可能填；不填就用默认 |
+| `WB_ENABLE_TRAVEL` | 不填=宠物 workflow 启用；填 `0` 关闭 |
+
+`WB_DOMAIN`、`WB_USER_ID`、`WB_ACCESS_TOKEN`、`QINGLONG_NOTIFY` 均已删除，**不要建**。
+
+### 工作流
+
+| 文件 | 运行什么 | 定时（UTC → 北京时间） |
+|---|---|---|
+| `.github/workflows/checkin.yml` | 先 `workbuddy_schedule.py` 判断时间，到点才跑 `workbuddy_checkin.py` | 心跳 `*/30 * * * *`（每 30 分钟）；实际执行时间由 Repository Variable `WB_CHECKIN_TIME` 决定，不填默认 `08:30,20:30` |
+| `.github/workflows/travel.yml` | `python workbuddy_buddy_travel.py`（可选宠物） | `15 */2 * * *` → 每 2 小时第 15 分；默认启用，`WB_ENABLE_TRAVEL=0` 关闭 |
+
+两个 workflow 都支持 **Actions → 对应 workflow → Run workflow** 手动触发。
+流程：checkout → Python 3.11 → `pip install -r requirements.txt` → 运行脚本（输出也写进 Step Summary）。
+
+### 定时时间变量 `WB_CHECKIN_TIME` 怎么生效
+
+GitHub Actions 的 `on.schedule.cron` **不能读取 Variables/Secrets 或表达式**，所以 workflow 里必须保留一个固定的心跳 `*/30 * * * *`；`checkin.yml` 只是在每 30 分钟时唤醒，然后运行 `workbuddy_schedule.py`：
+
+- 读取 Repository Variable `WB_CHECKIN_TIME`（**北京时间**、24 小时制、`HH:MM`、逗号分隔，如 `08:30,20:30`；只写一项也行）
+- 当前北京时间落在某个目标时间之后的第一个 30 分钟窗口内 → 输出 `run=true`，后面的 Python 3.11 / 安装依赖 / `workbuddy_checkin.py` 才会执行
+- 不填或留空 → 用默认 `08:30,20:30`
+- 填错格式（如 `8点半`）→ 该次 workflow 直接报错提示，不会静默乱跑
+- `workflow_dispatch` 手动触发 → **不看时间，立即执行签到**
+- 实际执行可能比目标时间晚 0~29 分钟（因为要等下一次心跳），加上 GitHub 定时任务本身也可能延迟几分钟；例如填 `08:15`，下一次心跳 `08:30` 就会执行。
+- 每 30 分钟一次心跳、共 48 次/天，会消耗私有仓库 Actions 免费分钟数；如果免费额度紧张，可以关闭不用的宠物 workflow，或把心跳 cron 改稀疏（同时改 `workbuddy_schedule.py` 的 `HEARTBEAT_MINUTES`）。
+
+### 推送到你自己的私有仓库
+
+```powershell
+cd D:\admin\Downloads\workbuddy-checkin
+git init -b main
+git add .
+git commit -m "feat: WorkBuddy unified automation for Qinglong and GitHub Actions"
+git remote add origin https://github.com/<你的用户名>/<你的仓库名>.git
+git push -u origin main
 ```
 
-## 🔀 工作流
+项目目录里不应出现任何 token/config 文件；`.gitignore` 已忽略 `.env`、`.token`、`*.secret`、`config.json` 等。
 
-**每日签到**
-```mermaid
-flowchart TD
-  A[定时触发] --> B{今日已签到?}
-  B -- 是 --> C[跳过 · 无副作用]
-  B -- 否 --> D[调用 daily-checkin]
-  D --> E[领取积分]
-  E --> F[回传积分/套餐数据]
-  F --> G[打印结果 · 青龙推送通知]
+## 五、相对青龙基准的改动
+
+- 新增 `workbuddy_common.py`，把青龙两份脚本里重复的账号解析、JWT、HTTP、日志、过期预警、通知合并成公共层。
+- 新增 GitHub Actions 的签到 workflow、可选宠物 workflow（参考仓库只有 release.yml，没有签到 workflow）。
+- 新增 `workbuddy_schedule.py`：签到时间由 Repository Variable `WB_CHECKIN_TIME` 在运行时判断（心跳 `*/30 * * * *` + 到点才执行），不在代码里写死 08:30/20:30。
+- **按使用者要求继续简化**：删除 `WB_ACCESS_TOKEN` 单账号变量（单个账号也用 `WB_ACCESS_TOKENS` 一项）；删除 `WB_DOMAIN`、`WB_USER_ID`、`QINGLONG_NOTIFY`；固定请求头/域名/UA 全部写死在公共层，`Authorization`、`X-User-Id` 自动从 token 生成。
+- 修复参考脚本 urllib 回退的问题：没 requests 时原 `ProxyHandler({"http": None, "https": None})` 会抛 `TypeError`；统一版无代理用 `ProxyHandler({})`。
+- 修复通知：原脚本在 Actions/本地会打印 `QLAPI is not defined`；统一版检测不到 QLAPI 就静默跳过。
+- 多账号 token 自动去重；GET 请求不再带 body；宠物归来时间按北京时间显示。
+
+## 六、文件清单
+
+```text
+workbuddy_checkin.py          每日签到 + 积分/套餐回传
+workbuddy_buddy_travel.py     宠物自动探险/领取（可选）
+workbuddy_common.py           公共层（也包括写死的请求头）
+workbuddy_schedule.py         GitHub Actions 签到时间判断（WB_CHECKIN_TIME）
+requirements.txt              requests>=2.25.0
+.github/workflows/checkin.yml 签到 Actions 工作流
+.github/workflows/travel.yml  宠物探险 Actions 工作流（可选）
+.gitignore                    忽略缓存/.env/.token/*.secret 等
+README.md                     本文档
 ```
-
-**宠物自动探险（状态机）**
-```mermaid
-stateDiagram-v2
-  [*] --> idle
-  idle --> traveling: depart 派出
-  traveling --> arrived: 探险归来
-  arrived --> idle: claim 领取积分
-  arrived --> idle: 已达每日上限 → 跳过
-  idle --> idle: 仅领取模式 WB_TRAVEL_AUTO_DEPART=0
-```
-
-## 🏗️ 架构
-
-```mermaid
-flowchart LR
-  S1[workbuddy_checkin.py] --> API[copilot.tencent.com 官方接口]
-  S2[workbuddy_buddy_travel.py] --> API
-  API --> Q[青龙面板 · 捕获 stdout 推送通知]
-  ENV[(环境变量 Token)] --> S1
-  ENV --> S2
-```
-
-## 🔐 获取 Token
-
-1. 登录 WorkBuddy 桌面客户端。
-2. 找到本机登录态文件：
-   - macOS：`~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`
-   - Windows：`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`
-   - Linux：`~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`
-3. 用任意编辑器打开，取 `auth.accessToken` 字段的整串值（通常以 `eyJ` 开头）作为 Token。
-
-## 🌿 环境变量
-
-| 变量名 | 必填 | 说明 |
-| --- | --- | --- |
-| `WB_ACCESS_TOKEN` | 二选一 | 单个账号的 Token |
-| `WB_ACCESS_TOKENS` | 二选一 | 多账号，逗号分隔；支持 `uid:nickname:token` / `uid:token` / 纯 `token`（nickname 用于区分多账号，可含冒号） |
-| `WB_USER_ID` | 否 | 手动指定 X-User-Id；不填时自动从 JWT 解析 `sub` |
-| `WB_TRAVEL_LOCATION` | 否 | 宠物探险地点（`workbuddy_buddy_travel.py`）：填数字 id 或 code，不填取配置第一个 |
-| `WB_TRAVEL_AUTO_DEPART` | 否 | 默认 `1`；设为 `0` 则【只领取、不自动派出】 |
-| `WB_PROXY` | 否 | 默认直连；如需代理填 `http://127.0.0.1:7897` 或 `socks5://127.0.0.1:7897` |
-| `WB_DOMAIN` | 否 | `X-Domain` 请求头，默认 `www.codebuddy.cn`（国际版账号可改为 `workbuddy.ai`） |
-| `QINGLONG_NOTIFY` | 否 | 默认 `1`；设为 `0` 关闭青龙通知标记 |
-
-## 🗺️ 路线图
-
-- [x] 每日自动签到（幂等）
-- [x] 宠物自动探险 + 自动领积分（@jinyehyy 提议）
-- [ ] 签到日历 / 连续天数统计
-- [ ] 失败自愈重试 + 企业微信单独告警
-- [ ] Web 配置面板（可视化填 Token）
-
-## ❓ 常见问题
-
-<details>
-<summary><b>Q：Token 会过期吗？</b></summary>
-
-会。登录态通常约 90 天有效，过期后脚本调用失败，需重新获取并更新环境变量。
-</details>
-
-<details>
-<summary><b>Q：多账号怎么配？</b></summary>
-
-用 `WB_ACCESS_TOKENS`，逗号分隔多个 Token；如需区分账号显示用 `uid:nickname:token` 形式，只指定 uid 用 `uid:token` 形式。
-</details>
-
-<details>
-<summary><b>Q：高频运行会重复签到 / 重复派宠物吗？</b></summary>
-
-不会。两个脚本都做了幂等处理：已签到直接跳过；宠物 idle 时调用 claim 返回 400 已被处理，不会报错或重复派。
-</details>
-
-<details>
-<summary><b>Q：没有 requests 能跑吗？</b></summary>
-
-能。脚本优先 `import requests`，缺失时自动回退到标准库 `urllib`，青龙环境通常已自带 requests。
-</details>
-
-## 🙏 致谢
-
-本项目的「宠物自动探险并自动领取积分」能力，由社区用户 **[@jinyehyy](https://github.com/jinyehyy)（能猫期货哥）** 在 [Issue #1](https://github.com/xmgzxmgz/workbuddy-checkin-qinglong/issues/1) 中提出并实现跟进，已随 `workbuddy_buddy_travel.py` 一起发布。欢迎更多朋友提 Issue / PR。
-
-## 📄 许可
-
-[MIT](LICENSE) © 贵志
-
----
-
-<p align="center">用 ⚡ 与 ☕ 制作 · 让签到自动跑</p>
